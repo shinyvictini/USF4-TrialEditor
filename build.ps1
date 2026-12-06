@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 
 Set-Location "$PSScriptRoot\tools"
 
-python -m pip install pyinstaller
+python -m pip install pyinstaller psutil bsdiff4
 
 if ($LASTEXITCODE -ne 0) {
     throw "Dependency installation failed."
@@ -11,7 +11,7 @@ if ($LASTEXITCODE -ne 0) {
 $buildArgs = @(
     "--noconfirm"
     "--clean"
-    "--onefile"
+    "--onedir"
     "--windowed"
     "--name", "USF4-TrialEditor"
     "--version-file", "version_info.txt"
@@ -32,4 +32,4 @@ if ($LASTEXITCODE -ne 0) {
     throw "Build failed."
 }
 
-Write-Host "Build complete: tools\dist\USF4-TrialEditor.exe"
+Write-Host "Build complete: tools\dist\USF4-TrialEditor\USF4-TrialEditor.exe"

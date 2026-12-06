@@ -1,4 +1,3 @@
-
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from pathlib import Path
@@ -7,6 +6,10 @@ import os
 import sys
 import json
 import hashlib
+import threading
+import runtime
+import copy
+from characters import CHARACTER_IDS
 
 from ui_patcher import build_ui
 from builder import CLGBuilder
@@ -177,12 +180,17 @@ class TrialEditor:
             for key in self.moves
         }
 
+        self.runtime_thread = None
+        self.stop_event = None
+        self.opponent_config = {}
         self.project_path = None
         self.create_ui()
         self.refresh_trials()
 
         self.trial_list.selection_set(0)
         self.refresh_combo()
+        self.check_runtime_status()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def create_ui(self):
 
@@ -265,6 +273,7 @@ class TrialEditor:
 
         settings.columnconfigure(0, weight=1)
         settings.columnconfigure(1, weight=1)
+        settings.columnconfigure(2, weight=1)
 
         ttk.Label(settings, text="Ultra Selection").grid(
             row=0, column=0, sticky="w"
@@ -272,6 +281,10 @@ class TrialEditor:
 
         ttk.Label(settings, text="Opponent Stance").grid(
             row=0, column=1, sticky="w"
+        )
+
+        ttk.Label(settings, text="Opponent").grid(
+            row=0, column=2, sticky="w"
         )
 
         self.ultra_picker = ttk.Combobox(
@@ -294,6 +307,16 @@ class TrialEditor:
             row=1, column=1, sticky="ew"
         )
 
+        self.opponent_picker = ttk.Combobox(
+            settings,
+            values=list(CHARACTER_IDS.keys()),
+            state="readonly"
+        )
+
+        self.opponent_picker.grid(
+            row=1, column=2, sticky="ew", padx=(0, 5)
+        )
+
         self.ultra_picker.bind(
             "<<ComboboxSelected>>", self.update_settings
         )
@@ -301,6 +324,13 @@ class TrialEditor:
         self.stance_picker.bind(
             "<<ComboboxSelected>>", self.update_settings
         )
+
+
+        self.opponent_picker.bind(
+            "<<ComboboxSelected>>", self.update_opponent
+        )
+        
+
 
         self.combo_list = tk.Listbox(
             right,
@@ -374,6 +404,25 @@ class TrialEditor:
                                ("Open Project", self.open_project),
                                ("Save Project", self.save_project)]:
             ttk.Button(project_buttons, text=label, command=command).pack(side="left", padx=4)
+        
+        runtime_buttons = ttk.Frame(bottom)
+        runtime_buttons.pack(fill="x", pady=(0, 5))
+       
+        self.runtime_button = ttk.Button(runtime_buttons, text="Start Runtime", command=self.toggle_runtime)
+        self.runtime_button.pack(side="left", padx=4)
+
+        
+        self.runtime_status = tk.StringVar(value="Runtime: Stopped")
+        self.runtime_label = ttk.Label(runtime_buttons, textvariable=self.runtime_status, foreground="red", padding=(4, 2))
+        self.runtime_label.pack(side="left", padx=10)
+
+        ttk.Label(
+            bottom,
+            text="Start runtime from offline Ultra Trials only.\nRestart runtime after changing opponents.\nReturn to trial selection between attempts.",
+            foreground="#8A6200", font=("Segoe UI", 10),
+            wraplength=780, padding=(4, 5)
+        ).pack(fill="x")
+
 
         trial_buttons = ttk.Frame(bottom)
         trial_buttons.pack(fill="x", pady=(0, 5))
@@ -401,7 +450,10 @@ class TrialEditor:
 
     def project_data(self):
         trials = []
+        character_id = CHARACTER_IDS["Evil Ryu"]
+        character_config = self.opponent_config.get(character_id, {})
         for n in range(1, 25):
+            opponent_id = character_config.get((n - 1), 26)
             commands = []
             for move in self.builder.combos[n]:
                 if isinstance(move, dict):
@@ -413,7 +465,8 @@ class TrialEditor:
                     commands.append({"original": list(move)})
             trials.append({"number": n, "moves": commands,
                            "ultra": self.builder.ultras[n],
-                           "stance": self.builder.stances[n]})
+                           "stance": self.builder.stances[n],
+                           "opponent": opponent_id})
         return {"format": "USF4-TrialEditor", "version": 1,
                 "character": "RYX", "source_sha256": KNOWN[CLG_REL],
                 "trials": trials}
@@ -444,11 +497,17 @@ class TrialEditor:
                     "USF4-TrialEditor", 1, "RYX", KNOWN[CLG_REL]):
                 raise ValueError("Unsupported project format or game version")
             candidate = CLGBuilder(ORIGINAL)
+            candidate_opponents = {}
+            character_id = CHARACTER_IDS["Evil Ryu"]
+            candidate_opponents[character_id] = {}
             counts = {n: len(c) for n, c in candidate.combos.items()}
             trials = data["trials"]
             if len(trials) != 24 or {t["number"] for t in trials} != set(range(1, 25)):
                 raise ValueError("Project must contain all 24 trials exactly once")
             for t in trials:
+                opponent_id = t.get("opponent", 26)
+                if type(opponent_id) is not int or opponent_id not in CHARACTER_IDS.values():
+                    raise ValueError("Invalid opponent ID")
                 n = t["number"]
                 if type(n) is not int or type(t["ultra"]) is not int or t["ultra"] not in (0, 1) or type(t["stance"]) is not int or t["stance"] not in (0, 1, 2):
                     raise ValueError("Invalid trial settings")
@@ -468,9 +527,12 @@ class TrialEditor:
                 candidate.combos[n] = commands
                 candidate.ultras[n] = t["ultra"]
                 candidate.stances[n] = t["stance"]
+                if opponent_id != 26:
+                    candidate_opponents[character_id][n - 1] = opponent_id
             if not messagebox.askyesno("Open Project", "Replace the current editor contents? Save any changes first.", parent=self.root):
                 return
             self.builder = candidate
+            self.opponent_config = candidate_opponents
             self.project_path = Path(path)
             self.current_trial = 1
             self.refresh_combo()
@@ -482,6 +544,7 @@ class TrialEditor:
         if not messagebox.askyesno("New Project", "Reset all editor trials? Save any changes first.", parent=self.root):
             return
         self.builder = CLGBuilder(ORIGINAL)
+        self.opponent_config = {}
         self.project_path = None
         self.current_trial = 1
         self.refresh_combo()
@@ -700,7 +763,10 @@ class TrialEditor:
         self.combo_list.selection_set(target)
 
     def reset_trial(self):
-
+        character_id = CHARACTER_IDS["Evil Ryu"]
+        character_config = self.opponent_config.get(character_id, {})
+        trial_index = self.current_trial - 1
+        character_config.pop(trial_index, None)    
         self.builder.reset_trial(self.current_trial)
         self.refresh_combo()
 
@@ -788,15 +854,27 @@ class TrialEditor:
     def refresh_settings(self):
         ultra = self.builder.ultras[self.current_trial]
         stance = self.builder.stances[self.current_trial]
+        character_id = CHARACTER_IDS["Evil Ryu"]
+        character_config = self.opponent_config.get(character_id, {})
+        trial_index = self.current_trial - 1
+        opponent_id = character_config.get(trial_index, 26)
 
+        for name, value in CHARACTER_IDS.items():
+            if value == opponent_id:
+                self.opponent_picker.set(name)
+                self.opponent_picker.selection_clear()
+                break
+        
         for name, value in ULTRA_OPTIONS.items():
             if value == ultra:
                 self.ultra_picker.set(name)
+                self.ultra_picker.selection_clear()
                 break
 
         for name, value in STANCE_OPTIONS.items():
             if value == stance:
                 self.stance_picker.set(name)
+                self.stance_picker.selection_clear()
                 break
 
     def auto_ultra(self, move):
@@ -805,6 +883,64 @@ class TrialEditor:
 
         elif move == "messatsu_goshoryu":
             self.builder.ultras[self.current_trial] = 1
+    
+    def start_runtime(self):
+        if self.runtime_thread is not None and self.runtime_thread.is_alive():
+            return
+        self.stop_event = threading.Event()
+        opponent_snapshot = copy.deepcopy(self.opponent_config)
+        self.runtime_thread = threading.Thread(target=runtime.start_runtime, args=(opponent_snapshot, self.stop_event))
+        self.runtime_thread.start()
+        
+        
+    
+    def stop_runtime(self):
+        if self.stop_event is not None:
+            self.stop_event.set()
+
+    def toggle_runtime(self):
+        if self.runtime_thread is not None and self.runtime_thread.is_alive():
+            self.stop_runtime()
+        else:
+            self.start_runtime()
+
+
+    
+    def check_runtime_status(self):
+        running = self.runtime_thread is not None and self.runtime_thread.is_alive()
+        self.root.after(250, self.check_runtime_status)
+        if running is True:
+            self.runtime_status.set("Runtime: Running")
+            self.runtime_label.configure(foreground="green")
+            self.runtime_button.configure(text="Stop Runtime")
+        else:
+            self.runtime_status.set("Runtime: Stopped")
+            self.runtime_label.configure(foreground="red")
+            self.runtime_button.configure(text="Start Runtime")
+    
+    def on_close(self):
+        self.stop_runtime()
+        if self.runtime_thread is not None and self.runtime_thread.is_alive():
+            self.root.after(100, self.on_close)
+        else:
+            self.root.destroy()
+    
+    def update_opponent(self, event=None):
+        opponent_name = self.opponent_picker.get()
+        character_id = CHARACTER_IDS["Evil Ryu"]
+        opponent_id = CHARACTER_IDS[opponent_name]
+        trial_index = self.current_trial - 1
+        if character_id not in self.opponent_config:
+            self.opponent_config[character_id] = {}
+        if opponent_id == 26:
+            self.opponent_config[character_id].pop(trial_index, None)
+        else:
+            self.opponent_config[character_id][trial_index] = opponent_id
+        print(self.opponent_config)
+
+
+
+
 
 
 if __name__ == "__main__":
@@ -817,6 +953,7 @@ if __name__ == "__main__":
         )
 
     root = tk.Tk()
+    root.withdraw()
     icon_path = Path(getattr(sys, "_MEIPASS", APP_DIR)) / "icon.ico"
 
     if icon_path.exists():
